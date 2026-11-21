@@ -181,13 +181,59 @@ function doPost(e) {
 
     const payload = JSON.parse(e.postData.contents);
 
+    // ─── ANTI-BOT & AUTOMATED SCRIPT SECURITY DEFENSES ──────────────────────────
+    // 1. Honeypot Trap Check: Bots automatically fill all hidden fields
+    const honeypot = String(payload.honeypot || payload._tt_bot_trap || "").trim();
+    if (honeypot.length > 0) {
+      console.warn("Security Alert: Automated bot honeypot triggered.");
+      return createJsonResponse({
+        success: false,
+        error: "Security validation failed. Automated submissions are blocked."
+      }, 403);
+    }
+
+    // 2. Human Velocity Verification: Rejects instant bot submissions (< 2000ms)
+    const elapsedMs = Number(payload.elapsedMs || 0);
+    if (elapsedMs > 0 && elapsedMs < 2000) {
+      console.warn("Security Alert: Superhuman velocity detected (" + elapsedMs + "ms).");
+      return createJsonResponse({
+        success: false,
+        error: "Submission rejected: Form was completed unnaturally fast. Automated bots are blocked."
+      }, 403);
+    }
+
+    // 3. Rate Limiting & Duplicate Flood Throttling
+    const phoneRaw = String(payload.mobile || payload.phone || "").trim();
+    const phoneClean = phoneRaw.replace(/[^0-9]/g, "").slice(-10);
+    const email = String(payload.email || "").trim().toLowerCase();
+
+    const cache = CacheService.getScriptCache();
+    if (cache && phoneClean) {
+      const rateLimitKey = "rl_" + phoneClean;
+      const currentAttempts = Number(cache.get(rateLimitKey) || 0);
+      if (currentAttempts >= 5) {
+        return createJsonResponse({
+          success: false,
+          error: "Rate limit exceeded. Please wait 10 minutes before submitting again."
+        }, 429);
+      }
+      cache.put(rateLimitKey, String(currentAttempts + 1), 600); // 10 minutes
+
+      const dupKey = "dup_" + phoneClean;
+      if (cache.get(dupKey)) {
+        return createJsonResponse({
+          success: false,
+          error: "Duplicate submission detected. Please wait 2 minutes before submitting again."
+        }, 429);
+      }
+      cache.put(dupKey, "1", 120); // 2 minutes duplicate cooldown
+    }
+    // ─────────────────────────────────────────────────────────────────────────────
+
     // Validate fields
     const firstName = String(payload.firstName || "").trim();
     const lastName = String(payload.lastName || "").trim();
     const fullName = String(payload.name || (firstName + " " + lastName)).trim();
-    const email = String(payload.email || "").trim().toLowerCase();
-    const phoneRaw = String(payload.mobile || payload.phone || "").trim();
-    const phoneClean = phoneRaw.replace(/[^0-9]/g, "").slice(-10);
 
     const employment = String(payload.employment || "Corporate").trim();
     const jobTitle = String(payload.jobTitle || "").trim();

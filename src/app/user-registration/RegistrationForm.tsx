@@ -16,8 +16,10 @@ import {
   RotateCcw,
   ShieldCheck,
   ArrowRight,
-  ExternalLink
+  ExternalLink,
+  Lock
 } from "lucide-react";
+import { initializeBotProtection, validateHumanSubmission } from "@/lib/bot-security";
 
 const PROGRAM_DETAILS: Record<string, { title: string; fee?: string }> = {
   "operational-logistics-fast-track": {
@@ -71,6 +73,19 @@ export default function RegistrationForm() {
   const [remainingSeconds, setRemainingSeconds] = useState(15 * 60); // 15 mins
   const [isCopied, setIsCopied] = useState(false);
   const [isManualChecking, setIsManualChecking] = useState(false);
+
+  // Anti-Bot Security State & Interaction Tracking
+  const mountedAtRef = useRef<number>(Date.now());
+  const interactionCountRef = useRef<number>(0);
+  const [botTrap, setBotTrap] = useState("");
+
+  useEffect(() => {
+    mountedAtRef.current = Date.now();
+    const cleanup = initializeBotProtection(() => {
+      interactionCountRef.current += 1;
+    });
+    return cleanup;
+  }, []);
 
   // Form Fields
   const [formData, setFormData] = useState({
@@ -204,6 +219,28 @@ export default function RegistrationForm() {
     e.preventDefault();
     setError("");
 
+    // ─── ANTI-BOT SECURITY VERIFICATION ──────────────────────────────────────────
+    const securityCheck = validateHumanSubmission({
+      mountedAt: mountedAtRef.current,
+      firstInteractionAt: null,
+      interactionCount: interactionCountRef.current,
+      honeypotValue: botTrap
+    });
+
+    if (!securityCheck.isValid) {
+      setError(securityCheck.error || "Automated submission blocked by anti-bot security filter.");
+      return;
+    }
+
+    const securityPayload = securityCheck.payload || {
+      securityToken: "HUMAN_VERIFIED",
+      elapsedMs: Date.now() - mountedAtRef.current,
+      interactionCount: interactionCountRef.current,
+      timestamp: Date.now(),
+      honeypot: ""
+    };
+    // ─────────────────────────────────────────────────────────────────────────────
+
     // Validate T&C
     if (!formData.iAgree) {
       setError("You must agree to the Terms & Conditions, Privacy Policy & Pricing Policy.");
@@ -272,7 +309,10 @@ export default function RegistrationForm() {
               companyName: companyAndProgramDetails,
               program: programDisplayName,
               webinarDate: formData.webinarDate,
-              iAgree: true
+              iAgree: true,
+              elapsedMs: securityPayload.elapsedMs,
+              securityToken: securityPayload.securityToken,
+              honeypot: securityPayload.honeypot
             })
           });
         } catch (err) {
@@ -304,7 +344,10 @@ export default function RegistrationForm() {
           employment: formData.employment,
           jobTitle: formData.jobTitle,
           program: programDisplayName,
-          webinarDate: formData.webinarDate
+          webinarDate: formData.webinarDate,
+          elapsedMs: securityPayload.elapsedMs,
+          securityToken: securityPayload.securityToken,
+          honeypot: securityPayload.honeypot
         })
       });
 
@@ -669,6 +712,32 @@ export default function RegistrationForm() {
       )}
 
       <form onSubmit={handleSubmit} className="space-y-4">
+        {/* Anti-Bot Honeypot Field (Hidden from humans; bots filling this are dropped immediately) */}
+        <div
+          style={{
+            position: "absolute",
+            left: "-9999px",
+            top: "-9999px",
+            width: "1px",
+            height: "1px",
+            overflow: "hidden",
+            opacity: 0,
+            pointerEvents: "none",
+          }}
+          aria-hidden="true"
+        >
+          <label htmlFor="_tt_bot_trap">Do not fill this field</label>
+          <input
+            type="text"
+            id="_tt_bot_trap"
+            name="_tt_bot_trap"
+            value={botTrap}
+            onChange={(e) => setBotTrap(e.target.value)}
+            tabIndex={-1}
+            autoComplete="off"
+          />
+        </div>
+
         {/* Name Fields */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="space-y-1">

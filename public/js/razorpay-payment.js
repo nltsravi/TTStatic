@@ -47,6 +47,7 @@ class TirwinPaymentFlow {
     this.currentQrData = null;
     this.remainingSeconds = 15 * 60; // 15 mins
     this.isManualChecking = false;
+    this.mountedAt = Date.now(); // Anti-bot velocity tracking
 
     // Stored Form Data for Retry Preservation
     this.formData = {
@@ -113,6 +114,11 @@ class TirwinPaymentFlow {
         ${errorMessage ? `<div style="background:#FEE2E2; color:#B91C1C; padding:0.75rem 1rem; border-radius:0.5rem; font-size:0.8125rem; margin-bottom:1rem; border:1px solid #FCA5A5;">${errorMessage}</div>` : ""}
 
         <form id="rzp-native-form" novalidate>
+          <!-- Anti-Bot Invisible Honeypot Trap -->
+          <div style="position:absolute; left:-9999px; top:-9999px; width:1px; height:1px; opacity:0; pointer-events:none;" aria-hidden="true">
+            <input type="text" name="_tt_bot_trap" tabindex="-1" autocomplete="off" />
+          </div>
+
           <div style="display:grid; grid-template-columns: 1fr 1fr; gap:0.75rem;">
             <div class="rzp-form-group">
               <label class="rzp-label">First Name <span class="required">*</span></label>
@@ -213,6 +219,19 @@ class TirwinPaymentFlow {
 
     this.formData = { firstName, lastName, email, mobile, employment, jobTitle, program, webinarDate: "TBD" };
 
+    // Anti-Bot Defense Checks
+    const botTrap = form._tt_bot_trap ? form._tt_bot_trap.value.trim() : "";
+    if (botTrap) {
+      this.showFieldError("agree", "Automated submission blocked by security filter.");
+      return;
+    }
+
+    const elapsedMs = Date.now() - (this.mountedAt || Date.now());
+    if (elapsedMs < 2000) {
+      this.showFieldError("agree", "Submission received unnaturally fast. Automated submissions are blocked.");
+      return;
+    }
+
     // Validations
     if (!firstName) {
       this.showFieldError("firstName", "First name is required.");
@@ -264,7 +283,9 @@ class TirwinPaymentFlow {
           employment,
           jobTitle,
           program,
-          webinarDate: "TBD"
+          webinarDate: "TBD",
+          elapsedMs: elapsedMs,
+          honeypot: ""
         })
       });
 
