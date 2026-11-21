@@ -1,10 +1,23 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useSearchParams, useRouter } from "next/navigation";
 import Image from "next/image";
 import Link from "next/link";
-import { CheckCircle2, Loader2, AlertCircle, BookOpen, Calendar, Tag } from "lucide-react";
+import {
+  CheckCircle2,
+  Loader2,
+  AlertCircle,
+  BookOpen,
+  Calendar,
+  Clock,
+  Copy,
+  Check,
+  RotateCcw,
+  ShieldCheck,
+  ArrowRight,
+  ExternalLink
+} from "lucide-react";
 
 const PROGRAM_DETAILS: Record<string, { title: string; fee?: string }> = {
   "operational-logistics-fast-track": {
@@ -25,6 +38,20 @@ const PROGRAM_DETAILS: Record<string, { title: string; fee?: string }> = {
   }
 };
 
+// Fallback Google Apps Script URL if environment variable is not defined
+const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbxsuDwRvDnCmBN3LxoxL50iFaCypSqlPqxjhjUUNkvSzoEzvowIYj4v8sSIsJaSBt70LA/exec";
+
+type UIState = "FORM" | "LOADING" | "QR_PAYMENT" | "SUCCESS" | "EXPIRED" | "ERROR";
+
+interface QrPaymentData {
+  qr_id: string;
+  image_url: string;
+  reference_id: string;
+  close_by?: number;
+  amount?: number;
+  product_name?: string;
+}
+
 export default function RegistrationForm() {
   const searchParams = useSearchParams();
   const router = useRouter();
@@ -35,11 +62,17 @@ export default function RegistrationForm() {
   const batchParam = searchParams.get("batch") || "";
 
   const programInfo = programId ? PROGRAM_DETAILS[programId] || { title: programId.replace(/-/g, " ") } : null;
+  const gasUrl = process.env.NEXT_PUBLIC_GOOGLE_SCRIPT_URL || DEFAULT_GAS_URL;
 
-  const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isSuccess, setIsSuccess] = useState(false);
+  // State Management
+  const [uiState, setUiState] = useState<UIState>("FORM");
   const [error, setError] = useState("");
+  const [qrData, setQrData] = useState<QrPaymentData | null>(null);
+  const [remainingSeconds, setRemainingSeconds] = useState(15 * 60); // 15 mins
+  const [isCopied, setIsCopied] = useState(false);
+  const [isManualChecking, setIsManualChecking] = useState(false);
 
+  // Form Fields
   const [formData, setFormData] = useState({
     firstName: "",
     lastName: "",
@@ -48,12 +81,15 @@ export default function RegistrationForm() {
     companyName: "",
     employment: "Corporate",
     jobTitle: "",
-    transactionId: "",
     webinarDate: batchParam || (programId === "operational-logistics-fast-track" ? "Option A: Nov 18 & Nov 19 (4:00 PM – 7:00 PM IST)" : "TBD"),
     expectations: "",
     interestedIn: programId || "",
-    iAgree: false
+    iAgree: true
   });
+
+  // Polling & Timer Refs
+  const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const timerIntervalRef = useRef<NodeJS.Timeout | null>(null);
 
   useEffect(() => {
     if (batchParam) {
@@ -61,8 +97,28 @@ export default function RegistrationForm() {
     }
   }, [batchParam]);
 
-  const handleChange = (e: any) => {
-    const { name, value, type, checked } = e.target;
+  // Clean up all intervals on unmount
+  useEffect(() => {
+    return () => {
+      if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+      if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+    };
+  }, []);
+
+  const clearTimers = useCallback(() => {
+    if (pollIntervalRef.current) {
+      clearInterval(pollIntervalRef.current);
+      pollIntervalRef.current = null;
+    }
+    if (timerIntervalRef.current) {
+      clearInterval(timerIntervalRef.current);
+      timerIntervalRef.current = null;
+    }
+  }, []);
+
+  const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
+    const { name, value, type } = e.target;
+    const checked = (e.target as HTMLInputElement).checked;
     setFormData(prev => ({
       ...prev,
       [name]: type === "checkbox" ? checked : value
@@ -70,40 +126,123 @@ export default function RegistrationForm() {
   };
 
   const handleTabSwitch = (type: "enroll" | "interested") => {
+    clearTimers();
+    setUiState("FORM");
+    setError("");
     const params = new URLSearchParams(searchParams.toString());
     params.set("form", type);
     router.replace(`/user-registration?${params.toString()}`);
   };
 
+  /**
+   * Status Polling logic (doGet?qr_id=...)
+   */
+  const checkStatus = useCallback(async (qrId: string, isManual = false) => {
+    try {
+      const response = await fetch(`${gasUrl}?qr_id=${encodeURIComponent(qrId)}`);
+      const data = await response.json();
+
+      if (!data.success) {
+        if (isManual) {
+          alert(data.error || "Verification in progress. If paid, please allow a few seconds for bank clearing.");
+        }
+        return;
+      }
+
+      if (data.status === "PAID") {
+        clearTimers();
+        setUiState("SUCCESS");
+      } else if (data.status === "EXPIRED") {
+        clearTimers();
+        setUiState("EXPIRED");
+        setError("This single-use UPI QR code has expired. Please generate a new QR code.");
+      } else if (isManual) {
+        alert("Payment is still pending. If you just authorized the UPI PIN in your banking app, please allow 5-10 seconds for confirmation.");
+      }
+    } catch (err) {
+      console.warn("Status check poll error:", err);
+      if (isManual) {
+        alert("Unable to reach verification service right now. Auto-check is running every 5 seconds.");
+      }
+    }
+  }, [gasUrl, clearTimers]);
+
+  /**
+   * Start 15-Minute Countdown
+   */
+  const startCountdown = useCallback((expirySeconds = 15 * 60) => {
+    setRemainingSeconds(expirySeconds);
+    if (timerIntervalRef.current) clearInterval(timerIntervalRef.current);
+
+    timerIntervalRef.current = setInterval(() => {
+      setRemainingSeconds(prev => {
+        if (prev <= 1) {
+          clearTimers();
+          setUiState("EXPIRED");
+          setError("Your 15-minute payment session has expired. No funds were deducted.");
+          return 0;
+        }
+        return prev - 1;
+      });
+    }, 1000);
+  }, [clearTimers]);
+
+  /**
+   * Start 5-second automatic polling
+   */
+  const startPolling = useCallback((qrId: string) => {
+    if (pollIntervalRef.current) clearInterval(pollIntervalRef.current);
+    pollIntervalRef.current = setInterval(() => {
+      checkStatus(qrId, false);
+    }, 5000);
+  }, [checkStatus]);
+
+  /**
+   * Main Submit Handler
+   */
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setIsSubmitting(true);
     setError("");
 
+    // Validate T&C
     if (!formData.iAgree) {
       setError("You must agree to the Terms & Conditions, Privacy Policy & Pricing Policy.");
-      setIsSubmitting(false);
       return;
     }
 
-    const programDisplayName = programInfo?.title || formData.interestedIn || programId;
+    // Validate 10-digit Indian Mobile Number
+    const cleanedMobile = formData.mobile.replace(/[^0-9]/g, "");
+    const indianMobileRegex = /^[6-9]\d{9}$/;
+    if (!indianMobileRegex.test(cleanedMobile)) {
+      setError("Please enter a valid 10-digit Indian mobile number (starting with 6, 7, 8, or 9).");
+      return;
+    }
 
+    // Validate Email
+    const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (!emailRegex.test(formData.email.trim())) {
+      setError("Please enter a valid email address.");
+      return;
+    }
+
+    const programDisplayName = programInfo?.title || formData.interestedIn || programId || "Logistics Training Program";
+
+    // ─── INTEREST FORM (NON-PAYMENT) FLOW ──────────────────────────────────────────
     if (isInterestForm) {
-      // 1. Submit directly to Google Form for Interest (Live Endpoint)
-      // Form URL: https://docs.google.com/forms/d/e/1FAIpQLScyXokqpJhx1NGi6Xc-sC_9HFUlc3RN_6laRttKWCcowCqWXw/viewform
-      const googleFormActionUrl = "https://docs.google.com/forms/d/e/1FAIpQLScyXokqpJhx1NGi6Xc-sC_9HFUlc3RN_6laRttKWCcowCqWXw/formResponse";
-      const gformData = new URLSearchParams();
-      gformData.append("entry.1722455060", formData.firstName);
-      gformData.append("entry.83990205", formData.lastName);
-      gformData.append("entry.1241286254", formData.email);
-      gformData.append("entry.358208186", formData.mobile);
-
-      // Include company name and program/batch details in entry.1964795572
+      setUiState("LOADING");
       const companyAndProgramDetails = [
         formData.companyName,
         programDisplayName ? `[Program: ${programDisplayName}]` : "",
         formData.webinarDate && formData.webinarDate !== "TBD" ? `[Batch: ${formData.webinarDate}]` : ""
       ].filter(Boolean).join(" ");
+
+      // 1. Google Form direct submit
+      const googleFormActionUrl = "https://docs.google.com/forms/d/e/1FAIpQLScyXokqpJhx1NGi6Xc-sC_9HFUlc3RN_6laRttKWCcowCqWXw/formResponse";
+      const gformData = new URLSearchParams();
+      gformData.append("entry.1722455060", formData.firstName);
+      gformData.append("entry.83990205", formData.lastName);
+      gformData.append("entry.1241286254", formData.email);
+      gformData.append("entry.358208186", cleanedMobile);
       gformData.append("entry.1964795572", companyAndProgramDetails || programDisplayName || "Interested Prospect");
       gformData.append("entry.1177480067", "I Agree");
 
@@ -111,20 +250,17 @@ export default function RegistrationForm() {
         await fetch(googleFormActionUrl, {
           method: "POST",
           mode: "no-cors",
-          headers: {
-            "Content-Type": "application/x-www-form-urlencoded"
-          },
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
           body: gformData.toString()
         });
       } catch (err) {
-        console.error("Google Form submission error:", err);
+        console.warn("Interest Google Form post error:", err);
       }
 
-      // 2. Secondary submission to Google Apps Script if URL provided
-      const scriptUrl = process.env.NEXT_PUBLIC_GOOGLE_SCRIPT_URL;
-      if (scriptUrl && scriptUrl !== "YOUR_GOOGLE_APPS_SCRIPT_URL_HERE") {
+      // 2. Google Apps Script backup
+      if (gasUrl) {
         try {
-          await fetch(scriptUrl, {
+          await fetch(gasUrl, {
             method: "POST",
             headers: { "Content-Type": "text/plain;charset=utf-8" },
             body: JSON.stringify({
@@ -132,7 +268,7 @@ export default function RegistrationForm() {
               firstName: formData.firstName,
               lastName: formData.lastName,
               email: formData.email,
-              mobile: formData.mobile,
+              mobile: cleanedMobile,
               companyName: companyAndProgramDetails,
               program: programDisplayName,
               webinarDate: formData.webinarDate,
@@ -140,96 +276,134 @@ export default function RegistrationForm() {
             })
           });
         } catch (err) {
-          console.warn("Optional Apps script notice:", err);
+          console.warn("Apps script backup notice:", err);
         }
       }
 
-      setIsSuccess(true);
-      setIsSubmitting(false);
+      setUiState("SUCCESS");
       return;
     }
 
-    // Standard Enrollment Flow:
-    // 1. Submit directly to Google Form for Enrollment (Live Endpoint)
-    // Form URL: https://docs.google.com/forms/d/e/1FAIpQLSewPLUL0NJJMrzLmcAVUwzNx7fMfL_7hbfqWI-8jix4Wkjumw/viewform
-    const enrollGoogleFormUrl = "https://docs.google.com/forms/d/e/1FAIpQLSewPLUL0NJJMrzLmcAVUwzNx7fMfL_7hbfqWI-8jix4Wkjumw/formResponse";
-    const enrollGFormData = new URLSearchParams();
-    enrollGFormData.append("entry.1722455060", formData.firstName);
-    enrollGFormData.append("entry.83990205", formData.lastName);
-    enrollGFormData.append("entry.1241286254", formData.email);
-    enrollGFormData.append("entry.358208186", formData.mobile);
-    enrollGFormData.append("entry.1175485496", formData.employment || "Corporate");
-
-    // Include job title, program and batch in entry.1964795572
-    const jobWithProgram = [
-      formData.jobTitle || "Enrolled Participant",
-      programDisplayName ? `[${programDisplayName}]` : "",
-      formData.webinarDate && formData.webinarDate !== "TBD" ? `[${formData.webinarDate}]` : ""
-    ].filter(Boolean).join(" ");
-    enrollGFormData.append("entry.1964795572", jobWithProgram);
-    
-    // Note: Google Form strictly validates entry.1514514414 to "TBD"
-    enrollGFormData.append("entry.1514514414", "TBD");
-    enrollGFormData.append("entry.688307402", formData.transactionId);
-    enrollGFormData.append("entry.220571170", "I Agree");
+    // ─── ENROLLMENT FLOW (RAZORPAY INSTANT SINGLE-USE UPI QR) ────────────────────
+    setUiState("LOADING");
 
     try {
-      await fetch(enrollGoogleFormUrl, {
+      // POST to Google Apps Script Web App (Content-Type: text/plain;charset=utf-8 bypasses CORS preflight)
+      const response = await fetch(gasUrl, {
         method: "POST",
-        mode: "no-cors",
         headers: {
-          "Content-Type": "application/x-www-form-urlencoded"
+          "Content-Type": "text/plain;charset=utf-8"
         },
-        body: enrollGFormData.toString()
+        body: JSON.stringify({
+          formType: "enroll",
+          firstName: formData.firstName,
+          lastName: formData.lastName,
+          name: `${formData.firstName} ${formData.lastName}`.trim(),
+          email: formData.email.trim(),
+          mobile: cleanedMobile,
+          employment: formData.employment,
+          jobTitle: formData.jobTitle,
+          program: programDisplayName,
+          webinarDate: formData.webinarDate
+        })
       });
-    } catch (err) {
-      console.error("Google Form enroll error:", err);
-    }
 
-    // 2. Secondary submission to Google Apps Script if configured
-    const scriptUrl = process.env.NEXT_PUBLIC_GOOGLE_SCRIPT_URL;
-    if (scriptUrl && scriptUrl !== "YOUR_GOOGLE_APPS_SCRIPT_URL_HERE") {
-      try {
-        await fetch(scriptUrl, {
-          method: "POST",
-          headers: { "Content-Type": "text/plain;charset=utf-8" },
-          body: JSON.stringify({
-            formType: "enroll",
-            firstName: formData.firstName,
-            lastName: formData.lastName,
-            email: formData.email,
-            mobile: formData.mobile,
-            employment: formData.employment,
-            jobTitle: jobWithProgram,
-            program: programDisplayName,
-            webinarDate: formData.webinarDate,
-            transactionId: formData.transactionId,
-            iAgree: true
-          })
-        });
-      } catch (err) {
-        console.warn("Optional Apps script notice:", err);
+      const result = await response.json();
+
+      if (!result.success || !result.qr_id || !result.image_url) {
+        throw new Error(result.error || "Failed to generate dynamic Razorpay UPI QR code.");
       }
-    }
 
-    setIsSuccess(true);
-    setIsSubmitting(false);
+      setQrData(result);
+      setUiState("QR_PAYMENT");
+      startCountdown(15 * 60);
+      startPolling(result.qr_id);
+
+    } catch (err: any) {
+      console.error("QR Generation Error:", err);
+      setUiState("ERROR");
+      setError(err?.message || "Unable to initiate payment with payment gateway. Please try again.");
+    }
   };
 
-  if (isSuccess) {
+  /**
+   * Manual Status Verification Button Click
+   */
+  const handleManualCheck = async () => {
+    if (!qrData?.qr_id || isManualChecking) return;
+    setIsManualChecking(true);
+    try {
+      await checkStatus(qrData.qr_id, true);
+    } finally {
+      setIsManualChecking(false);
+    }
+  };
+
+  /**
+   * Copy Reference ID to Clipboard
+   */
+  const handleCopyRef = () => {
+    if (qrData?.reference_id) {
+      navigator.clipboard.writeText(qrData.reference_id);
+      setIsCopied(true);
+      setTimeout(() => setIsCopied(false), 2000);
+    }
+  };
+
+  const formatTimer = (seconds: number) => {
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  };
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // 4. SUCCESS STATE UI
+  // ─────────────────────────────────────────────────────────────────────────────
+  if (uiState === "SUCCESS") {
     return (
       <div className="w-full h-full flex flex-col items-center justify-center p-6 md:p-10 text-center animate-fade-up">
         <div className="w-16 h-16 bg-emerald-100 text-emerald-600 rounded-full flex items-center justify-center mb-4 shadow-sm">
           <CheckCircle2 className="w-10 h-10" />
         </div>
-        <h2 className="text-2xl font-bold text-[var(--navy)] mb-2">
-          {isInterestForm ? "Interest Registered Successfully!" : "Enrollment Submitted Successfully!"}
+        <span className="inline-block text-[11px] font-bold uppercase tracking-wider px-3 py-1 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded-full mb-3">
+          {isInterestForm ? "Interest Captured" : "Payment Verified & Seat Confirmed"}
+        </span>
+        <h2 className="text-2xl md:text-3xl font-extrabold text-[var(--navy)] mb-2">
+          {isInterestForm ? "Interest Registered Successfully!" : "Enrollment Confirmed!"}
         </h2>
         <p className="text-gray-600 text-sm max-w-md mb-6 leading-relaxed">
           {isInterestForm 
-            ? "Thank you for expressing interest. Our team has received your submission and will contact you shortly with cohort schedules and webinar onboarding details."
-            : "Your enrollment request and payment transaction reference have been recorded. Our team will verify and send your official confirmation and Zoom access details via email."}
+            ? "Thank you for expressing interest. Our academic counseling team has received your submission and will contact you shortly with cohort schedules."
+            : "Your ₹500 fee has been successfully verified via Razorpay UPI and recorded in our official roster. A confirmation receipt with cohort onboarding details has been sent to your email."}
         </p>
+
+        {!isInterestForm && qrData?.reference_id && (
+          <div className="w-full max-w-sm bg-gray-50 border border-gray-200 rounded-xl p-4 mb-6 text-left text-xs space-y-2">
+            <div className="flex justify-between py-1 border-b border-gray-200">
+              <span className="text-gray-500 font-medium">Participant</span>
+              <span className="font-bold text-[var(--navy)]">{formData.firstName} {formData.lastName}</span>
+            </div>
+            <div className="flex justify-between py-1 border-b border-gray-200">
+              <span className="text-gray-500 font-medium">Email</span>
+              <span className="font-bold text-[var(--navy)]">{formData.email}</span>
+            </div>
+            <div className="flex justify-between py-1 border-b border-gray-200">
+              <span className="text-gray-500 font-medium">Amount Paid</span>
+              <span className="font-bold text-emerald-700">₹{qrData.amount || 500}.00</span>
+            </div>
+            <div className="flex justify-between py-1 border-b border-gray-200">
+              <span className="text-gray-500 font-medium">Reference ID</span>
+              <span className="font-mono font-bold text-[var(--navy)]">{qrData.reference_id}</span>
+            </div>
+            <div className="flex justify-between py-1">
+              <span className="text-gray-500 font-medium">Status</span>
+              <span className="font-bold text-emerald-600 flex items-center gap-1">
+                <ShieldCheck className="w-3.5 h-3.5" /> PAID (Automated)
+              </span>
+            </div>
+          </div>
+        )}
+
         <div className="flex flex-col sm:flex-row gap-3">
           <Link href="/training" className="px-6 py-2.5 bg-[var(--navy)] text-white text-sm font-bold rounded-lg hover:bg-[#1a2744] transition-all">
             Explore Training Programs
@@ -242,6 +416,175 @@ export default function RegistrationForm() {
     );
   }
 
+  // ─────────────────────────────────────────────────────────────────────────────
+  // 3. QR PAYMENT STATE UI
+  // ─────────────────────────────────────────────────────────────────────────────
+  if (uiState === "QR_PAYMENT" && qrData) {
+    const isUrgent = remainingSeconds <= 120;
+    return (
+      <div className="w-full p-4 md:p-8 animate-fade-up">
+        {/* Top Header */}
+        <div className="flex items-center justify-between border-b border-gray-100 pb-4 mb-4">
+          <div>
+            <span className="text-[10px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-[var(--gold-pale)] text-[var(--navy)]">
+              Single-Use UPI QR
+            </span>
+            <h2 className="text-xl md:text-2xl font-extrabold text-[var(--navy)] mt-1">
+              Scan & Pay ₹{qrData.amount || 500}
+            </h2>
+          </div>
+          <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-full font-mono text-xs font-bold ${
+            isUrgent ? "bg-red-100 text-red-700 animate-pulse" : "bg-amber-100 text-amber-800"
+          }`}>
+            <Clock className="w-3.5 h-3.5" />
+            <span>{formatTimer(remainingSeconds)}</span>
+          </div>
+        </div>
+
+        <p className="text-xs text-gray-600 mb-4">
+          Open Google Pay, PhonePe, Paytm, BHIM, or any banking app on your phone and scan the single-use QR code below to complete your enrollment.
+        </p>
+
+        {/* QR Code Presentation Box */}
+        <div className="bg-gradient-to-b from-white to-gray-50 border border-gray-200 rounded-2xl p-5 sm:p-6 shadow-sm flex flex-col items-center text-center mb-5">
+          {/* Focused Standalone QR Code Frame - displays ONLY the QR code matrix at large scale */}
+          <div className="relative w-[260px] h-[260px] sm:w-[280px] sm:h-[280px] bg-white rounded-2xl border-2 border-gray-200 shadow-md overflow-hidden flex items-center justify-center mb-2">
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={qrData.image_url}
+              alt="Razorpay Dynamic UPI QR Code"
+              className="absolute w-[390px] sm:w-[420px] max-w-none h-auto select-none pointer-events-none"
+              style={{
+                top: "50%",
+                left: "50%",
+                transform: "translate(-50%, -51.2%)",
+              }}
+            />
+          </div>
+
+          <a
+            href={qrData.image_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[11px] text-gray-500 hover:text-[var(--gold)] inline-flex items-center gap-1 mb-3 transition-colors underline decoration-dotted"
+          >
+            <span>View Full Merchant Standee</span>
+            <ExternalLink className="w-3 h-3" />
+          </a>
+
+          <div className="w-full max-w-xs bg-white border border-gray-200 rounded-lg p-2.5 flex items-center justify-between text-xs mb-3 shadow-2xs">
+            <div className="text-left">
+              <span className="text-[10px] text-gray-400 block uppercase font-semibold">Reference ID</span>
+              <span className="font-mono font-bold text-[var(--navy)]">{qrData.reference_id}</span>
+            </div>
+            <button
+              type="button"
+              onClick={handleCopyRef}
+              className="px-2 py-1 text-xs text-[var(--gold)] font-medium hover:bg-[var(--gold-pale)] rounded transition-colors flex items-center gap-1"
+            >
+              {isCopied ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+              <span>{isCopied ? "Copied" : "Copy"}</span>
+            </button>
+          </div>
+
+          {/* Supported UPI Apps */}
+          <div className="flex flex-wrap items-center justify-center gap-1.5 text-[10px] font-semibold text-gray-500">
+            <span className="px-2 py-0.5 bg-white border border-gray-200 rounded">GPay</span>
+            <span className="px-2 py-0.5 bg-white border border-gray-200 rounded">PhonePe</span>
+            <span className="px-2 py-0.5 bg-white border border-gray-200 rounded">Paytm</span>
+            <span className="px-2 py-0.5 bg-white border border-gray-200 rounded">BHIM</span>
+            <span className="px-2 py-0.5 bg-white border border-gray-200 rounded">CRED</span>
+            <span className="px-2 py-0.5 bg-white border border-gray-200 rounded">Any UPI</span>
+          </div>
+        </div>
+
+        {/* Action Controls */}
+        <div className="space-y-2.5">
+          <button
+            type="button"
+            onClick={handleManualCheck}
+            disabled={isManualChecking}
+            className="w-full py-3 bg-[var(--navy)] hover:bg-[#1a2744] text-white text-sm font-bold rounded-lg shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-75"
+          >
+            {isManualChecking ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" />
+                <span>Checking Bank Status...</span>
+              </>
+            ) : (
+              <>
+                <Check className="w-4 h-4" />
+                <span>I have Paid — Check Status</span>
+              </>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              clearTimers();
+              setUiState("FORM");
+            }}
+            className="w-full py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 text-xs font-semibold rounded-lg transition-all"
+          >
+            Cancel / Edit Registration Details
+          </button>
+        </div>
+
+        <p className="text-[11px] text-gray-400 text-center mt-4">
+          🔒 Automated verification runs in background every 5 seconds. Do not close this window until confirmed.
+        </p>
+      </div>
+    );
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // 5. EXPIRED / ERROR STATE UI
+  // ─────────────────────────────────────────────────────────────────────────────
+  if (uiState === "EXPIRED" || uiState === "ERROR") {
+    const isExpired = uiState === "EXPIRED";
+    return (
+      <div className="w-full h-full flex flex-col items-center justify-center p-6 md:p-10 text-center animate-fade-up">
+        <div className="w-14 h-14 bg-red-100 text-red-600 rounded-full flex items-center justify-center mb-4 shadow-sm">
+          <AlertCircle className="w-8 h-8" />
+        </div>
+        <h3 className="text-xl md:text-2xl font-bold text-[var(--navy)] mb-2">
+          {isExpired ? "Payment QR Code Expired" : "Payment Request Error"}
+        </h3>
+        <p className="text-gray-600 text-xs md:text-sm max-w-md mb-6 leading-relaxed">
+          {error || (isExpired 
+            ? "For your security, single-use Razorpay UPI QR codes expire after 15 minutes. No funds were debited. Click below to generate a fresh QR code."
+            : "An unexpected error occurred while communicating with the payment gateway. Please retry.")}
+        </p>
+
+        <div className="flex flex-col sm:flex-row gap-3 w-full max-w-xs">
+          <button
+            type="button"
+            onClick={(e) => handleSubmit(e)}
+            className="w-full py-2.5 bg-[var(--navy)] hover:bg-[#1a2744] text-white text-xs font-bold rounded-lg shadow-md transition-all flex items-center justify-center gap-1.5"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            <span>Generate New QR Code</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              clearTimers();
+              setUiState("FORM");
+              setError("");
+            }}
+            className="w-full py-2.5 border border-gray-300 text-gray-700 text-xs font-semibold rounded-lg hover:bg-gray-50 transition-all"
+          >
+            Edit Information
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // 1. FORM STATE & 2. LOADING STATE UI
+  // ─────────────────────────────────────────────────────────────────────────────
   return (
     <div className="w-full p-4 md:p-8">
       {/* Switcher Tabs */}
@@ -255,8 +598,10 @@ export default function RegistrationForm() {
               : "border-transparent text-gray-400 hover:text-gray-600"
           }`}
         >
-          <span>Enroll Now</span>
-          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--gold)]/20 text-[var(--navy)] font-bold">Direct Seat</span>
+          <span>Enroll & Pay</span>
+          <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--gold)]/20 text-[var(--navy)] font-bold">
+            ₹500 Instant UPI
+          </span>
         </button>
         <button
           type="button"
@@ -292,29 +637,27 @@ export default function RegistrationForm() {
               </p>
             )}
           </div>
-          {programInfo.fee && (
-            <div className="flex-shrink-0 text-right">
-              <span className="text-[10px] text-gray-500 uppercase block">Fee</span>
-              <span className="text-base font-extrabold text-[var(--navy)] bg-white px-2.5 py-1 rounded-md border border-gray-200 shadow-sm inline-block">
-                {programInfo.fee}
-              </span>
-            </div>
-          )}
+          <div className="flex-shrink-0 text-right">
+            <span className="text-[10px] text-gray-500 uppercase block">Fixed Fee</span>
+            <span className="text-base font-extrabold text-[var(--navy)] bg-white px-2.5 py-1 rounded-md border border-gray-200 shadow-sm inline-block">
+              ₹500
+            </span>
+          </div>
         </div>
       )}
 
       {/* Header */}
       <div className="mb-6 border-b border-gray-100 pb-4">
         <span className="text-[11px] font-bold text-[var(--gold)] uppercase tracking-wider">
-          {isInterestForm ? "Program Interest" : "Direct Enrollment"}
+          {isInterestForm ? "Program Interest" : "Instant UPI Enrollment"}
         </span>
         <h2 className="text-xl md:text-2xl font-extrabold text-[var(--navy)]">
-          {isInterestForm ? "Express Interest Registration" : "Complete Registration"}
+          {isInterestForm ? "Express Interest Registration" : "User Registration & Payment"}
         </h2>
         <p className="text-xs md:text-sm text-gray-500 mt-1">
           {isInterestForm 
             ? "Fill out your details below to register interest for upcoming cohorts." 
-            : "Complete payment via UPI QR code below and provide details to confirm your seat."}
+            : "Enter your contact details to generate an instant, single-use Razorpay UPI QR code."}
         </p>
       </div>
 
@@ -330,11 +673,29 @@ export default function RegistrationForm() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="space-y-1">
             <label className="text-xs font-semibold text-gray-700">First Name *</label>
-            <input required type="text" name="firstName" value={formData.firstName} onChange={handleChange} className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none" placeholder="John" />
+            <input
+              required
+              type="text"
+              name="firstName"
+              value={formData.firstName}
+              onChange={handleChange}
+              disabled={uiState === "LOADING"}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none disabled:bg-gray-100"
+              placeholder="e.g. Rahul"
+            />
           </div>
           <div className="space-y-1">
             <label className="text-xs font-semibold text-gray-700">Last Name *</label>
-            <input required type="text" name="lastName" value={formData.lastName} onChange={handleChange} className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none" placeholder="Doe" />
+            <input
+              required
+              type="text"
+              name="lastName"
+              value={formData.lastName}
+              onChange={handleChange}
+              disabled={uiState === "LOADING"}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none disabled:bg-gray-100"
+              placeholder="e.g. Sharma"
+            />
           </div>
         </div>
 
@@ -342,130 +703,142 @@ export default function RegistrationForm() {
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="space-y-1">
             <label className="text-xs font-semibold text-gray-700">Email Address *</label>
-            <input required type="email" name="email" value={formData.email} onChange={handleChange} className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none" placeholder="john@example.com" />
+            <input
+              required
+              type="email"
+              name="email"
+              value={formData.email}
+              onChange={handleChange}
+              disabled={uiState === "LOADING"}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none disabled:bg-gray-100"
+              placeholder="rahul@example.com"
+            />
           </div>
           <div className="space-y-1">
-            <label className="text-xs font-semibold text-gray-700">Mobile Number *</label>
-            <input required type="tel" name="mobile" value={formData.mobile} onChange={handleChange} className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none" placeholder="+91 9876543210" />
+            <label className="text-xs font-semibold text-gray-700">Mobile (10-Digit Indian) *</label>
+            <div className="flex items-center">
+              <span className="px-2.5 py-2 text-xs font-bold text-gray-500 bg-gray-100 border border-r-0 border-gray-300 rounded-l-lg select-none">
+                +91
+              </span>
+              <input
+                required
+                type="tel"
+                maxLength={10}
+                name="mobile"
+                value={formData.mobile}
+                onChange={handleChange}
+                disabled={uiState === "LOADING"}
+                className="w-full px-3 py-2 text-sm rounded-r-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none disabled:bg-gray-100 font-mono"
+                placeholder="9876543210"
+              />
+            </div>
           </div>
         </div>
 
-        {/* Interest Form Specific Field: Company / College Name */}
-        {isInterestForm ? (
+        {/* Professional Details */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           <div className="space-y-1">
-            <label className="text-xs font-semibold text-gray-700">Company / College Name</label>
-            <input type="text" name="companyName" value={formData.companyName} onChange={handleChange} className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none" placeholder="e.g. Tirwin Logistics / University" />
+            <label className="text-xs font-semibold text-gray-700">Employment Status</label>
+            <select
+              name="employment"
+              value={formData.employment}
+              onChange={handleChange}
+              disabled={uiState === "LOADING"}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none bg-white disabled:bg-gray-100"
+            >
+              <option value="Corporate">Corporate Professional</option>
+              <option value="Independent Consultant">Independent Consultant</option>
+              <option value="Student / Fresher">Student / Fresher</option>
+              <option value="Academic / Faculty">Academic / Faculty</option>
+            </select>
           </div>
-        ) : (
-          /* Enrollment Fields: Employment & Job Title */
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label className="text-xs font-semibold text-gray-700">Employment Status *</label>
-              <select required name="employment" value={formData.employment} onChange={handleChange} className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none bg-white">
-                <option value="Corporate">Corporate</option>
-                <option value="Self Employed">Self Employed</option>
-                <option value="Student">Student</option>
-              </select>
-            </div>
-            <div className="space-y-1">
-              <label className="text-xs font-semibold text-gray-700">Job Title / Designation</label>
-              <input type="text" name="jobTitle" value={formData.jobTitle} onChange={handleChange} className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none" placeholder="e.g. Logistics Executive" />
-            </div>
+          <div className="space-y-1">
+            <label className="text-xs font-semibold text-gray-700">
+              {isInterestForm ? "Company / College Name" : "Job Title / Role"}
+            </label>
+            <input
+              type="text"
+              name={isInterestForm ? "companyName" : "jobTitle"}
+              value={isInterestForm ? formData.companyName : formData.jobTitle}
+              onChange={handleChange}
+              disabled={uiState === "LOADING"}
+              className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none disabled:bg-gray-100"
+              placeholder={isInterestForm ? "e.g. Acme Logistics Pvt Ltd" : "e.g. Operations Executive"}
+            />
           </div>
-        )}
+        </div>
 
-        {/* Batch / Session Selection for both flows */}
+        {/* Batch Selection */}
         <div className="space-y-1">
-          <label className="text-xs font-semibold text-gray-700">Preferred Batch / Date *</label>
-          <select 
-            required 
-            name="webinarDate" 
-            value={formData.webinarDate} 
-            onChange={handleChange} 
-            className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none bg-white font-medium text-[var(--navy)]"
+          <label className="text-xs font-semibold text-gray-700">Preferred Batch / Date</label>
+          <select
+            name="webinarDate"
+            value={formData.webinarDate}
+            onChange={handleChange}
+            disabled={uiState === "LOADING"}
+            className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none bg-white font-medium text-[var(--navy)] disabled:bg-gray-100"
           >
-            {programId === "operational-logistics-fast-track" ? (
-              <>
-                <option value="Option A: Nov 18 & Nov 19 (4:00 PM – 7:00 PM IST)">
-                  Option A: Nov 18 & Nov 19 (4:00 PM – 7:00 PM IST)
-                </option>
-                <option value="Option B: Nov 25 & Nov 26 (4:00 PM – 7:00 PM IST)">
-                  Option B: Nov 25 & Nov 26 (4:00 PM – 7:00 PM IST)
-                </option>
-                <option value="TBD">TBD / Flexible Future Batch</option>
-              </>
-            ) : (
-              <>
-                <option value="TBD">TBD / Flexible Batch</option>
-                <option value="Option A: Nov 18 & Nov 19 (4:00 PM – 7:00 PM IST)">
-                  Option A: Nov 18 & Nov 19 (4:00 PM – 7:00 PM IST)
-                </option>
-                <option value="Option B: Nov 25 & Nov 26 (4:00 PM – 7:00 PM IST)">
-                  Option B: Nov 25 & Nov 26 (4:00 PM – 7:00 PM IST)
-                </option>
-              </>
-            )}
+            <option value="Option A: Nov 18 & Nov 19 (4:00 PM – 7:00 PM IST)">
+              Option A: Nov 18 & Nov 19 (4:00 PM – 7:00 PM IST)
+            </option>
+            <option value="Option B: Nov 25 & Nov 26 (4:00 PM – 7:00 PM IST)">
+              Option B: Nov 25 & Nov 26 (4:00 PM – 7:00 PM IST)
+            </option>
+            <option value="TBD">TBD / Flexible Future Batch</option>
           </select>
         </div>
-
-        {/* Conditional Enroll Fields (QR Code & Transaction ID) */}
-        {!isInterestForm && (
-          <div className="mt-4 pt-4 border-t border-gray-100 flex flex-col sm:flex-row items-center sm:items-start gap-4">
-            <div className="flex-shrink-0 bg-white p-2.5 rounded-xl shadow-sm border border-gray-200 flex flex-col items-center">
-              <div className="relative w-28 h-28 mb-1">
-                <Image src="/payment-qr.png" alt="Payment QR Code" fill className="object-contain" />
-              </div>
-              <p className="text-[11px] text-[var(--navy)] font-bold text-center">
-                {programInfo?.fee ? `Pay ${programInfo.fee}` : "Scan to Pay"}
-              </p>
-              <p className="text-[9px] text-gray-500">UPI / QR Code</p>
-            </div>
-
-            <div className="flex-grow space-y-3 w-full">
-              <div className="space-y-1">
-                <label className="text-xs font-semibold text-gray-700">UPI Transaction ID / UTR Number *</label>
-                <input 
-                  required 
-                  type="text" 
-                  name="transactionId" 
-                  value={formData.transactionId} 
-                  onChange={handleChange} 
-                  className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 focus:ring-1 focus:ring-[var(--gold)] focus:border-transparent transition-all outline-none font-mono" 
-                  placeholder="e.g. 12-digit UPI Ref / UTR No." 
-                />
-                <p className="text-[11px] text-gray-500">Enter the transaction reference from your payment confirmation.</p>
-              </div>
-            </div>
-          </div>
-        )}
 
         {/* T&C Agreement */}
         <div className="pt-3 border-t border-gray-100">
           <label className="flex items-start gap-2 cursor-pointer group">
             <div className="relative flex items-center mt-0.5">
-              <input type="checkbox" name="iAgree" checked={formData.iAgree} onChange={handleChange} className="w-4 h-4 border-2 border-gray-300 rounded text-[var(--gold)] focus:ring-[var(--gold)] transition-colors cursor-pointer" />
+              <input
+                type="checkbox"
+                name="iAgree"
+                checked={formData.iAgree}
+                onChange={handleChange}
+                disabled={uiState === "LOADING"}
+                className="w-4 h-4 border-2 border-gray-300 rounded text-[var(--gold)] focus:ring-[var(--gold)] transition-colors cursor-pointer"
+              />
             </div>
             <span className="text-xs text-gray-600 leading-snug">
-              By submitting this form, I have read and understand the <a href="/terms-conditions" target="_blank" className="text-[var(--navy)] font-semibold hover:underline">Terms & Conditions</a>, <a href="/privacy-policy" target="_blank" className="text-[var(--navy)] font-semibold hover:underline">Privacy Policy</a> & <a href="/pricing-policy" target="_blank" className="text-[var(--navy)] font-semibold hover:underline">Pricing Policy</a>.
+              By submitting this form, I agree to the{" "}
+              <a href="/terms-conditions" target="_blank" className="text-[var(--navy)] font-semibold hover:underline">
+                Terms & Conditions
+              </a>
+              ,{" "}
+              <a href="/privacy-policy" target="_blank" className="text-[var(--navy)] font-semibold hover:underline">
+                Privacy Policy
+              </a>{" "}
+              &{" "}
+              <a href="/pricing-policy" target="_blank" className="text-[var(--navy)] font-semibold hover:underline">
+                Pricing Policy
+              </a>
+              .
             </span>
           </label>
         </div>
 
         {/* Submit Button */}
         <div className="pt-3">
-          <button 
-            type="submit" 
-            disabled={isSubmitting}
-            className="w-full py-3 bg-[var(--navy)] hover:bg-[#1a2744] text-white text-sm font-bold rounded-lg shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-70 disabled:cursor-not-allowed"
+          <button
+            type="submit"
+            disabled={uiState === "LOADING"}
+            className="w-full py-3.5 bg-[var(--navy)] hover:bg-[#1a2744] text-white text-sm font-bold rounded-lg shadow-md transition-all flex items-center justify-center gap-2 disabled:opacity-75 disabled:cursor-not-allowed"
           >
-            {isSubmitting ? (
+            {uiState === "LOADING" ? (
               <>
                 <Loader2 className="w-4 h-4 animate-spin" />
-                Submitting Registration...
+                <span>
+                  {isInterestForm ? "Submitting Inquiry..." : "Generating Single-Use Razorpay UPI QR..."}
+                </span>
               </>
             ) : (
               <>
-                {isInterestForm ? "Submit Interest" : "Confirm Enrollment"}
+                <span>
+                  {isInterestForm ? "Submit Interest" : "Proceed to Pay ₹500 via UPI QR"}
+                </span>
+                <ArrowRight className="w-4 h-4" />
               </>
             )}
           </button>
