@@ -1,20 +1,20 @@
 "use client";
 
 import React, { useState, useEffect, useRef } from "react";
-import { ShieldCheck, Lock, CheckCircle2, UserCheck, Loader2, RefreshCw } from "lucide-react";
+import { ShieldCheck, Lock, UserCheck, Loader2 } from "lucide-react";
 
 export default function TrainerRegistrationPage() {
     const [isLoading, setIsLoading] = useState(true);
     const [isHumanVerified, setIsHumanVerified] = useState(false);
     const [isVerifying, setIsVerifying] = useState(false);
-    const [interactionCount, setInteractionCount] = useState(0);
-    const mountTimeRef = useRef<number>(Date.now());
+    const interactionCountRef = useRef<number>(0);
+    const mountTimeRef = useRef<number>(0);
 
     // Track human presence via interactions
     useEffect(() => {
         mountTimeRef.current = Date.now();
         const handleInteraction = () => {
-            setInteractionCount(prev => prev + 1);
+            interactionCountRef.current += 1;
         };
 
         window.addEventListener("mousemove", handleInteraction, { passive: true });

@@ -1,15 +1,16 @@
 /**
  * ==============================================================================
- * TIRWIN TALENT - MODULAR RAZORPAY SINGLE-USE UPI QR CODE PAYMENT CLIENT
+ * TIRWIN TALENT - MODULAR RAZORPAY PAYMENT LINK & MODAL CLIENT
  * ==============================================================================
  * 
- * Handles full 5-stage UI lifecycle:
- * 1. FORM STATE      : User info validation (10-digit Indian mobile, email, name)
- * 2. LOADING STATE   : Disables submit, triggers backend doPost with spinner
- * 3. QR PAYMENT STATE: Renders Razorpay UPI QR, 15-minute countdown, 5s polling,
- *                      and manual status check button
- * 4. SUCCESS STATE   : Stops polling on PAID, renders verification & receipt card
- * 5. EXPIRED/ERROR   : Handles timeout/rejection, offers "Generate New QR Code"
+ * Handles full UI lifecycle:
+ * 1. FORM STATE         : User info validation (10-digit Indian mobile, email, name)
+ * 2. LOADING STATE      : Disables submit, triggers backend doPost with spinner
+ * 3. PAYMENT MODAL STATE: Loads secure Razorpay Payment Link (prefilled with email,
+ *                         phone, and amount) inside a modal window, polls every 4s
+ * 4. SUCCESS STATE      : Automatically closes modal on PAID, refreshes form to
+ *                         verified success page
+ * 5. EXPIRED/ERROR      : Handles timeout/rejection, offers "Generate New Payment Link"
  * 
  * BACKEND ZERO-SECRET CONTRACT:
  * - Sends Content-Type: text/plain;charset=utf-8 to bypass CORS OPTIONS preflight.
@@ -19,7 +20,7 @@
 
 // ─── CONFIGURATION ─────────────────────────────────────────────────────────────
 // Replace with your active Google Apps Script Web App Deployment URL
-const GAS_WEB_APP_URL = "https://script.google.com/macros/s/AKfycbyasZinwwOk-bM_Z_IZx4n1eSAdvn-YpBRGkUoKivY1tAMBAmIacevxzibOghj1VhTB/exec";
+const GAS_WEB_APP_URL = "https://script.google.com/macros/s/AKfycby6jCb70XkuyzSQ-ZyWREiT35HBt59ROpN6JyuuZbecPPhChxlwZ0h3Vp9tBA6kdM9s/exec";
 
 class TirwinPaymentFlow {
   /**
@@ -41,13 +42,14 @@ class TirwinPaymentFlow {
     this.onSuccess = options.onSuccess || null;
 
     // State Tracking
-    this.state = "FORM"; // 'FORM' | 'LOADING' | 'QR_PAYMENT' | 'SUCCESS' | 'EXPIRED' | 'ERROR'
+    this.state = "FORM"; // 'FORM' | 'LOADING' | 'PAYMENT_MODAL' | 'SUCCESS' | 'EXPIRED' | 'ERROR'
     this.pollInterval = null;
     this.timerInterval = null;
-    this.currentQrData = null;
-    this.remainingSeconds = 15 * 60; // 15 mins
+    this.currentPaymentData = null;
+    this.remainingSeconds = 20 * 60; // 20 mins
     this.isManualChecking = false;
     this.mountedAt = Date.now(); // Anti-bot velocity tracking
+    this.modalEl = null;
 
     // Stored Form Data for Retry Preservation
     this.formData = {
@@ -76,22 +78,28 @@ class TirwinPaymentFlow {
 
     switch (this.state) {
       case "FORM":
+        this.closeModalElement();
         this.renderFormState();
         break;
       case "LOADING":
+        this.closeModalElement();
         this.renderLoadingState();
         break;
-      case "QR_PAYMENT":
-        this.renderQrPaymentState();
+      case "PAYMENT_MODAL":
+        this.renderFormState("", true);
+        this.openPaymentModal();
         break;
       case "SUCCESS":
+        this.closeModalElement();
         this.renderSuccessState();
         break;
       case "EXPIRED":
       case "ERROR":
+        this.closeModalElement();
         this.renderErrorOrExpiredState();
         break;
       default:
+        this.closeModalElement();
         this.renderFormState();
     }
   }
@@ -99,17 +107,19 @@ class TirwinPaymentFlow {
   /**
    * 1. FORM STATE
    */
-  renderFormState(errorMessage = "") {
-    this.clearTimers();
+  renderFormState(errorMessage = "", isModalActive = false) {
+    if (!isModalActive) {
+      this.clearTimers();
+    }
     this.container.innerHTML = `
       <div class="rzp-card">
         <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 0.75rem;">
-          <span class="rzp-badge">Single-Use UPI QR</span>
+          <span class="rzp-badge">Secure Payment Link</span>
           <span style="font-size: 0.8125rem; font-weight: 700; color: var(--tt-navy);">Fixed Fee: ₹${this.fixedAmountINR}</span>
         </div>
 
         <h2 class="rzp-title">Enrollment & Instant Payment</h2>
-        <p class="rzp-subtitle">Enter your contact details to generate an instant, single-use Razorpay UPI QR code.</p>
+        <p class="rzp-subtitle">Fill out your registration details and click Pay Now to complete your payment in a secure Razorpay modal window.</p>
 
         ${errorMessage ? `<div style="background:#FEE2E2; color:#B91C1C; padding:0.75rem 1rem; border-radius:0.5rem; font-size:0.8125rem; margin-bottom:1rem; border:1px solid #FCA5A5;">${errorMessage}</div>` : ""}
 
@@ -180,8 +190,8 @@ class TirwinPaymentFlow {
             <div class="rzp-error-text" id="err-agree" style="display:none;"></div>
           </div>
 
-          <button type="submit" class="rzp-btn-primary" id="rzp-submit-btn">
-            <span>Pay ₹${this.fixedAmountINR} via UPI QR</span>
+          <button type="submit" class="rzp-btn-primary" id="rzp-submit-btn" ${isModalActive ? "disabled" : ""}>
+            <span>Pay Now (₹${this.fixedAmountINR})</span>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>
           </button>
         </form>
@@ -193,7 +203,7 @@ class TirwinPaymentFlow {
   }
 
   /**
-   * Form validation & submission handler
+   * Form validation & submission handler (Pay Now)
    */
   async handleFormSubmit(e) {
     e.preventDefault();
@@ -266,8 +276,7 @@ class TirwinPaymentFlow {
     this.render();
 
     try {
-      // POST to Google Apps Script Web App
-      // Notice: Content-Type: text/plain;charset=utf-8 avoids CORS OPTIONS preflight
+      // POST to Google Apps Script Web App to generate secure Razorpay Payment Link
       const response = await fetch(this.gasUrl, {
         method: "POST",
         headers: {
@@ -280,6 +289,8 @@ class TirwinPaymentFlow {
           name: `${firstName} ${lastName}`.trim(),
           email,
           mobile,
+          phone: mobile,
+          amount: this.fixedAmountINR,
           employment,
           jobTitle,
           program,
@@ -291,19 +302,34 @@ class TirwinPaymentFlow {
 
       const result = await response.json();
 
-      if (!result.success || !result.qr_id || !result.image_url) {
-        throw new Error(result.error || "Failed to generate dynamic Razorpay UPI QR code.");
+      const linkId = result.payment_link_id || result.qr_id;
+      const linkUrl = result.payment_url || result.short_url || result.image_url;
+
+      if (!result.success || !linkId || !linkUrl) {
+        throw new Error(result.error || "Failed to generate Razorpay payment link.");
       }
 
-      this.currentQrData = result;
-      this.remainingSeconds = 15 * 60; // 15 mins
-      this.state = "QR_PAYMENT";
+      this.currentPaymentData = {
+        payment_link_id: linkId,
+        payment_url: linkUrl,
+        reference_id: result.reference_id || "TT_REF",
+        amount: result.amount || this.fixedAmountINR
+      };
+
+      // Immediately store user details in the linked Google Sheet via the Enrollment Google Form
+      // if the backend script hasn't already recorded it
+      if (!result.sheet_recorded && !result.form_recorded) {
+        this.submitEnrollmentToGoogleForm("INITIATED (₹500 Link Generated)", this.currentPaymentData.reference_id, linkId);
+      }
+
+      this.remainingSeconds = 20 * 60; // 20 mins
+      this.state = "PAYMENT_MODAL";
       this.render();
       this.startCountdown();
-      this.startPolling(result.qr_id);
+      this.startPolling(linkId);
 
     } catch (err) {
-      console.error("Payment init error:", err);
+      console.error("Payment link init error:", err);
       this.state = "ERROR";
       this.renderErrorOrExpiredState(err.message || "An unexpected error occurred while communicating with the payment gateway.");
     }
@@ -328,116 +354,150 @@ class TirwinPaymentFlow {
     this.container.innerHTML = `
       <div class="rzp-card" style="text-align:center; padding: 3rem 1.5rem;">
         <div class="rzp-spinner-navy" style="width:2.5rem; height:2.5rem; margin:0 auto 1.5rem auto; border-width:3px;"></div>
-        <h3 class="rzp-title" style="font-size:1.25rem;">Generating Instant UPI QR Code...</h3>
-        <p class="rzp-subtitle" style="margin-bottom:0;">Connecting securely to Razorpay & reserving your registration seat. This will take just a moment.</p>
+        <h3 class="rzp-title" style="font-size:1.25rem;">Generating Secure Razorpay Payment Link...</h3>
+        <p class="rzp-subtitle" style="margin-bottom:0;">Connecting securely to Razorpay with your email & phone details. Opening payment modal window...</p>
       </div>
     `;
   }
 
   /**
-   * 3. QR PAYMENT STATE
+   * 3. PAYMENT LINK MODAL WINDOW
    */
-  renderQrPaymentState() {
-    const qr = this.currentQrData || {};
-    const refId = qr.reference_id || "TT_REF";
-    const amount = qr.amount || this.fixedAmountINR;
+  openPaymentModal() {
+    this.closeModalElement();
 
-    this.container.innerHTML = `
-      <div class="rzp-card">
-        <div style="display:flex; justify-content:space-between; align-items:center;">
-          <span class="rzp-badge">Awaiting Payment</span>
-          <span id="rzp-timer" class="rzp-timer-pill">
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
-            <span id="rzp-timer-text">15:00</span>
-          </span>
+    const pData = this.currentPaymentData || {};
+    const refId = pData.reference_id || "TT_REF";
+    const amount = pData.amount || this.fixedAmountINR;
+    const paymentUrl = pData.payment_url || "";
+
+    const modalOverlay = document.createElement("div");
+    modalOverlay.className = "rzp-modal-overlay";
+    modalOverlay.id = "rzp-payment-modal-overlay";
+
+    modalOverlay.innerHTML = `
+      <div class="rzp-modal-dialog" role="dialog" aria-modal="true">
+        <!-- Modal Header -->
+        <div class="rzp-modal-header">
+          <div>
+            <div class="rzp-modal-title">Complete Razorpay Payment — ₹${amount}</div>
+            <div class="rzp-modal-subtitle">
+              ${this.escapeHtml(this.formData.firstName)} ${this.escapeHtml(this.formData.lastName)} • ${this.escapeHtml(this.formData.email)} • +91 ${this.escapeHtml(this.formData.mobile)}
+            </div>
+          </div>
+          <div style="display:flex; align-items:center; gap:0.5rem;">
+            <span id="rzp-timer" class="rzp-timer-pill" style="margin-top:0;">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              <span id="rzp-timer-text">20:00</span>
+            </span>
+            <button type="button" class="rzp-modal-close-btn" id="rzp-modal-close" title="Close Modal">&times;</button>
+          </div>
         </div>
 
-        <h2 class="rzp-title" style="margin-top:0.75rem;">Scan & Pay ₹${amount}</h2>
-        <p class="rzp-subtitle">Open any UPI app on your phone and scan the QR code below. Valid for a single payment only.</p>
-
-        <!-- QR Display Box -->
-        <div class="rzp-qr-wrapper">
-          <!-- Standalone Focused QR Code Frame -->
-          <div class="rzp-qr-image-box">
-            <img src="${qr.image_url}" alt="Razorpay Single-Use UPI QR Code" />
+        <!-- Reference & New Tab Sub-bar -->
+        <div class="rzp-modal-subbar">
+          <div>
+            <span style="color:#6B7280;">Ref:</span>
+            <strong style="font-family:monospace; color:var(--tt-navy);">${this.escapeHtml(refId)}</strong>
+            <button type="button" class="rzp-copy-btn" id="rzp-copy-ref">Copy</button>
           </div>
-
-          <a href="${qr.image_url}" target="_blank" rel="noopener noreferrer" style="font-size: 0.75rem; color: #6B7280; text-decoration: underline; margin-bottom: 0.75rem; display: inline-flex; align-items: center; gap: 0.25rem;">
-            <span>View Full Merchant Standee</span>
+          <a href="${this.escapeHtml(paymentUrl)}" target="_blank" rel="noopener noreferrer" class="rzp-modal-ext-link">
+            <span>Open Payment Link in New Tab</span>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
           </a>
-
-          <div class="rzp-ref-box">
-            <div style="text-align:left;">
-              <div class="rzp-ref-label">Reference ID</div>
-              <div class="rzp-ref-value">${refId}</div>
-            </div>
-            <button type="button" class="rzp-copy-btn" id="rzp-copy-ref">Copy Ref</button>
-          </div>
-
-          <div class="rzp-upi-apps">
-            <span class="rzp-upi-tag">Google Pay</span>
-            <span class="rzp-upi-tag">PhonePe</span>
-            <span class="rzp-upi-tag">Paytm</span>
-            <span class="rzp-upi-tag">BHIM</span>
-            <span class="rzp-upi-tag">CRED UPI</span>
-            <span class="rzp-upi-tag">Any Banking UPI</span>
-          </div>
         </div>
 
-        <!-- Action Buttons -->
-        <div style="display:flex; flex-direction:column; gap:0.75rem;">
-          <button type="button" class="rzp-btn-primary" id="rzp-check-status-btn">
-            <span>I've Paid — Check Status</span>
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="20 6 9 17 4 12"/></svg>
-          </button>
-
-          <button type="button" class="rzp-btn-secondary" id="rzp-cancel-btn">
-            <span>Cancel / Edit Information</span>
-          </button>
+        <!-- Razorpay Payment Link Iframe Container -->
+        <div class="rzp-modal-body">
+          <div class="rzp-modal-loader" id="rzp-iframe-loader">
+            <div class="rzp-spinner-navy" style="width:2rem; height:2rem; margin-bottom:0.75rem; border-width:3px;"></div>
+            <div style="font-weight:700; color:var(--tt-navy); font-size:0.875rem;">Loading Secure Razorpay Payment Page...</div>
+          </div>
+          <iframe
+            src="${this.escapeHtml(paymentUrl)}"
+            id="rzp-payment-iframe"
+            class="rzp-modal-iframe"
+            title="Razorpay Payment Link"
+            allow="payment *"
+          ></iframe>
         </div>
 
-        <div style="text-align:center; margin-top:1rem; font-size:0.75rem; color:#9CA3AF;">
-          🔒 Secured by Razorpay & Google Sheet Integration. Status checks automatically every 5 seconds.
+        <!-- Modal Footer -->
+        <div class="rzp-modal-footer">
+          <div style="font-size:0.75rem; color:#4B5563;">
+            🔒 Window closes automatically & refreshes to confirmation page once paid.
+          </div>
+          <div style="display:flex; gap:0.5rem;">
+            <button type="button" class="rzp-btn-primary" id="rzp-check-status-btn" style="width:auto; padding:0.5rem 1rem; font-size:0.75rem;">
+              <span>I've Paid — Verify Now</span>
+            </button>
+            <button type="button" class="rzp-btn-secondary" id="rzp-cancel-btn" style="width:auto; padding:0.5rem 0.75rem; font-size:0.75rem;">
+              <span>Cancel</span>
+            </button>
+          </div>
         </div>
       </div>
     `;
 
-    // Event Bindings
-    const copyBtn = this.container.querySelector("#rzp-copy-ref");
-    copyBtn.addEventListener("click", () => {
-      navigator.clipboard.writeText(refId);
-      copyBtn.textContent = "Copied!";
-      setTimeout(() => { copyBtn.textContent = "Copy Ref"; }, 2000);
-    });
+    document.body.appendChild(modalOverlay);
+    this.modalEl = modalOverlay;
 
-    const checkBtn = this.container.querySelector("#rzp-check-status-btn");
-    checkBtn.addEventListener("click", () => this.manualCheckStatus());
+    const iframeEl = modalOverlay.querySelector("#rzp-payment-iframe");
+    const loaderEl = modalOverlay.querySelector("#rzp-iframe-loader");
+    if (iframeEl && loaderEl) {
+      iframeEl.addEventListener("load", () => {
+        loaderEl.style.display = "none";
+      });
+    }
 
-    const cancelBtn = this.container.querySelector("#rzp-cancel-btn");
-    cancelBtn.addEventListener("click", () => {
+    const copyBtn = modalOverlay.querySelector("#rzp-copy-ref");
+    if (copyBtn) {
+      copyBtn.addEventListener("click", () => {
+        navigator.clipboard.writeText(refId);
+        copyBtn.textContent = "Copied!";
+        setTimeout(() => { copyBtn.textContent = "Copy"; }, 2000);
+      });
+    }
+
+    const checkBtn = modalOverlay.querySelector("#rzp-check-status-btn");
+    if (checkBtn) {
+      checkBtn.addEventListener("click", () => this.manualCheckStatus());
+    }
+
+    const handleCancel = () => {
       this.clearTimers();
+      this.closeModalElement();
       this.state = "FORM";
       this.render();
-    });
+    };
+
+    const cancelBtn = modalOverlay.querySelector("#rzp-cancel-btn");
+    const closeBtn = modalOverlay.querySelector("#rzp-modal-close");
+    if (cancelBtn) cancelBtn.addEventListener("click", handleCancel);
+    if (closeBtn) closeBtn.addEventListener("click", handleCancel);
+  }
+
+  closeModalElement() {
+    if (this.modalEl && this.modalEl.parentNode) {
+      this.modalEl.parentNode.removeChild(this.modalEl);
+    }
+    this.modalEl = null;
   }
 
   /**
-   * 15-Minute Countdown Timer
+   * Countdown Timer
    */
   startCountdown() {
     if (this.timerInterval) clearInterval(this.timerInterval);
-
-    const timerText = this.container.querySelector("#rzp-timer-text");
-    const timerPill = this.container.querySelector("#rzp-timer");
 
     const updateDisplay = () => {
       const minutes = Math.floor(this.remainingSeconds / 60);
       const seconds = this.remainingSeconds % 60;
       const formatted = `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
 
-      const currentTimerText = this.container.querySelector("#rzp-timer-text");
-      const currentTimerPill = this.container.querySelector("#rzp-timer");
+      const root = this.modalEl || this.container;
+      const currentTimerText = root ? root.querySelector("#rzp-timer-text") : null;
+      const currentTimerPill = root ? root.querySelector("#rzp-timer") : null;
       if (currentTimerText) currentTimerText.textContent = formatted;
 
       if (this.remainingSeconds <= 120 && currentTimerPill) {
@@ -446,8 +506,9 @@ class TirwinPaymentFlow {
 
       if (this.remainingSeconds <= 0) {
         this.clearTimers();
+        this.closeModalElement();
         this.state = "EXPIRED";
-        this.renderErrorOrExpiredState("Your 15-minute UPI QR session has expired for security. Please generate a fresh QR code.");
+        this.renderErrorOrExpiredState("Your payment session has expired for security. Please generate a fresh payment link.");
       } else {
         this.remainingSeconds--;
       }
@@ -458,41 +519,42 @@ class TirwinPaymentFlow {
   }
 
   /**
-   * Automated 5-Second Status Polling
+   * Automated 4-Second Status Polling
    */
-  startPolling(qrId) {
+  startPolling(linkId) {
     if (this.pollInterval) clearInterval(this.pollInterval);
 
     this.pollInterval = setInterval(async () => {
-      if (this.state !== "QR_PAYMENT") {
+      if (this.state !== "PAYMENT_MODAL") {
         this.clearTimers();
         return;
       }
-      await this.checkPaymentStatus(qrId, false);
-    }, 5000);
+      await this.checkPaymentStatus(linkId, false);
+    }, 4000);
   }
 
   /**
    * Manual Status Check Trigger
    */
   async manualCheckStatus() {
-    if (!this.currentQrData || !this.currentQrData.qr_id || this.isManualChecking) return;
+    if (!this.currentPaymentData || !this.currentPaymentData.payment_link_id || this.isManualChecking) return;
 
-    const checkBtn = this.container.querySelector("#rzp-check-status-btn");
+    const root = this.modalEl || this.container;
+    const checkBtn = root ? root.querySelector("#rzp-check-status-btn") : null;
     if (!checkBtn) return;
 
     this.isManualChecking = true;
     const originalHtml = checkBtn.innerHTML;
     checkBtn.innerHTML = `
       <div class="rzp-spinner"></div>
-      <span>Verifying with Bank...</span>
+      <span>Verifying...</span>
     `;
     checkBtn.disabled = true;
 
     try {
-      await this.checkPaymentStatus(this.currentQrData.qr_id, true);
+      await this.checkPaymentStatus(this.currentPaymentData.payment_link_id, true);
     } finally {
-      if (this.state === "QR_PAYMENT") {
+      if (this.state === "PAYMENT_MODAL" && checkBtn) {
         checkBtn.innerHTML = originalHtml;
         checkBtn.disabled = false;
         this.isManualChecking = false;
@@ -501,11 +563,11 @@ class TirwinPaymentFlow {
   }
 
   /**
-   * Polls doGet?qr_id=... on Google Apps Script
+   * Polls doGet?payment_link_id=... on Google Apps Script
    */
-  async checkPaymentStatus(qrId, isManual = false) {
+  async checkPaymentStatus(linkId, isManual = false) {
     try {
-      const fetchUrl = `${this.gasUrl}?qr_id=${encodeURIComponent(qrId)}`;
+      const fetchUrl = `${this.gasUrl}?payment_link_id=${encodeURIComponent(linkId)}&qr_id=${encodeURIComponent(linkId)}`;
       const response = await fetch(fetchUrl);
       const result = await response.json();
 
@@ -518,6 +580,14 @@ class TirwinPaymentFlow {
 
       if (result.status === "PAID") {
         this.clearTimers();
+        // Record verified PAID status to Google Form / Sheet
+        this.submitEnrollmentToGoogleForm(
+          "PAID (₹500 Verified)",
+          result.reference_id || (this.currentPaymentData ? this.currentPaymentData.reference_id : "TT_PAID"),
+          result.payment_id ? `${linkId} | PayID: ${result.payment_id}` : linkId
+        );
+        // Automatically close the modal window and refresh form to success page
+        this.closeModalElement();
         this.state = "SUCCESS";
         this.renderSuccessState(result);
         if (typeof this.onSuccess === "function") {
@@ -525,15 +595,16 @@ class TirwinPaymentFlow {
         }
       } else if (result.status === "EXPIRED") {
         this.clearTimers();
+        this.closeModalElement();
         this.state = "EXPIRED";
-        this.renderErrorOrExpiredState("This QR code has expired or closed. Please generate a new one to complete payment.");
+        this.renderErrorOrExpiredState("This payment link has expired or closed. Please generate a new one to complete payment.");
       } else if (isManual) {
-        alert("Payment is still pending. If you just completed the UPI transfer on your phone, please allow 5-10 seconds for bank confirmation.");
+        alert("Payment is still pending. Once you complete payment in the Razorpay window, this modal will close automatically.");
       }
     } catch (err) {
       console.warn("Status poll warning:", err);
       if (isManual) {
-        alert("Could not reach verification server. We'll continue checking automatically every 5 seconds.");
+        alert("Could not reach verification server. We'll continue checking automatically every 4 seconds.");
       }
     }
   }
@@ -542,7 +613,9 @@ class TirwinPaymentFlow {
    * 4. SUCCESS STATE
    */
   renderSuccessState(result = {}) {
-    const refId = result.reference_id || (this.currentQrData ? this.currentQrData.reference_id : "TT_CONFIRMED");
+    this.closeModalElement();
+    const refId = result.reference_id || (this.currentPaymentData ? this.currentPaymentData.reference_id : "TT_CONFIRMED");
+    const paymentId = result.payment_id || "";
     const amount = result.amount || this.fixedAmountINR;
 
     this.container.innerHTML = `
@@ -552,8 +625,8 @@ class TirwinPaymentFlow {
         </div>
 
         <span class="rzp-badge" style="background:#D1FAE5; color:#065F46;">Payment Verified & Recorded</span>
-        <h2 class="rzp-title" style="margin-top:0.75rem; margin-bottom:0.25rem;">Enrollment Confirmed!</h2>
-        <p class="rzp-subtitle">Your UPI payment has been verified and registered in our system.</p>
+        <h2 class="rzp-title" style="margin-top:0.75rem; margin-bottom:0.25rem;">Registration & Payment Successful!</h2>
+        <p class="rzp-subtitle">Your payment has been verified via Razorpay and recorded in our system.</p>
 
         <table class="rzp-detail-table">
           <tr>
@@ -565,16 +638,25 @@ class TirwinPaymentFlow {
             <td class="rzp-detail-val">${this.escapeHtml(this.formData.email)}</td>
           </tr>
           <tr>
+            <td class="rzp-detail-label">Mobile</td>
+            <td class="rzp-detail-val">+91 ${this.escapeHtml(this.formData.mobile)}</td>
+          </tr>
+          <tr>
             <td class="rzp-detail-label">Amount Paid</td>
             <td class="rzp-detail-val">₹${amount}.00</td>
           </tr>
           <tr>
             <td class="rzp-detail-label">Reference ID</td>
-            <td class="rzp-detail-val" style="font-family:monospace; font-size:0.875rem;">${refId}</td>
+            <td class="rzp-detail-val" style="font-family:monospace; font-size:0.875rem;">${this.escapeHtml(refId)}</td>
           </tr>
+          ${paymentId ? `
+          <tr>
+            <td class="rzp-detail-label">Razorpay Payment ID</td>
+            <td class="rzp-detail-val" style="font-family:monospace; font-size:0.875rem;">${this.escapeHtml(paymentId)}</td>
+          </tr>` : ""}
           <tr>
             <td class="rzp-detail-label">Status</td>
-            <td class="rzp-detail-val" style="color:#059669;">PAID (Verified)</td>
+            <td class="rzp-detail-val" style="color:#059669;">PAID (Receipt Emailed)</td>
           </tr>
         </table>
 
@@ -582,7 +664,7 @@ class TirwinPaymentFlow {
           A formal confirmation receipt and onboarding instructions have been dispatched to your email. You will receive Zoom calendar coordinates 24 hours prior to the batch.
         </p>
 
-        <div style="display:flex; flex-direction:column; sm:flex-row; gap:0.75rem;">
+        <div style="display:flex; flex-direction:column; gap:0.75rem;">
           <a href="/training" class="rzp-btn-primary" style="text-decoration:none;">
             <span>Explore More Programs</span>
           </a>
@@ -599,6 +681,7 @@ class TirwinPaymentFlow {
    */
   renderErrorOrExpiredState(errorMessage = "") {
     this.clearTimers();
+    this.closeModalElement();
     const isExpired = this.state === "EXPIRED";
 
     this.container.innerHTML = `
@@ -608,17 +691,17 @@ class TirwinPaymentFlow {
         </div>
 
         <h3 class="rzp-title" style="font-size:1.375rem; color:#991B1B;">
-          ${isExpired ? "QR Code Session Expired" : "Payment Request Error"}
+          ${isExpired ? "Payment Link Session Expired" : "Payment Request Error"}
         </h3>
 
         <p class="rzp-subtitle" style="margin-bottom:1.5rem;">
           ${errorMessage || (isExpired
-        ? "For security, single-use UPI QR codes are valid for 15 minutes only. No funds were debited."
+        ? "For security, Razorpay payment links expire after the active window. No funds were debited."
         : "We encountered an issue creating your payment session. Please retry.")}
         </p>
 
         <button type="button" class="rzp-btn-primary" id="rzp-retry-btn">
-          <span>Generate New QR Code</span>
+          <span>Generate New Payment Link</span>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
         </button>
 
@@ -632,10 +715,8 @@ class TirwinPaymentFlow {
 
     const retryBtn = this.container.querySelector("#rzp-retry-btn");
     retryBtn.addEventListener("click", () => {
-      // Re-trigger form submit using preserved formData
       this.state = "LOADING";
       this.render();
-      // Re-post to GAS
       this.handleFormSubmit({
         preventDefault: () => { },
         target: {
@@ -656,6 +737,55 @@ class TirwinPaymentFlow {
       this.state = "FORM";
       this.render();
     });
+  }
+
+  /**
+   * Submits user registration details directly to the Enrollment Google Form
+   * (1FAIpQLSewPLUL0NJJMrzLmcAVUwzNx7fMfL_7hbfqWI-8jix4Wkjumw) so the linked Google Sheet
+   * always stores the user's registration details.
+   */
+  async submitEnrollmentToGoogleForm(statusLabel, refId, linkId) {
+    try {
+      const empLower = String(this.formData.employment || "Corporate").toLowerCase();
+      let normalizedEmp = "Corporate";
+      if (empLower.includes("self") || empLower.includes("independent") || empLower.includes("consultant")) {
+        normalizedEmp = "Self Employed";
+      } else if (empLower.includes("student") || empLower.includes("fresher")) {
+        normalizedEmp = "Student";
+      }
+
+      const jobWithProgram = [
+        this.formData.jobTitle || "Enrolled Participant",
+        this.formData.program ? `[${this.formData.program}]` : ""
+      ].filter(Boolean).join(" ");
+
+      const txnSummary = [
+        statusLabel || "PENDING",
+        refId ? `Ref: ${refId}` : "",
+        linkId ? `Link: ${linkId}` : ""
+      ].filter(Boolean).join(" | ");
+
+      const enrollFormUrl = "https://docs.google.com/forms/d/e/1FAIpQLSewPLUL0NJJMrzLmcAVUwzNx7fMfL_7hbfqWI-8jix4Wkjumw/formResponse";
+      const formBody = new URLSearchParams();
+      formBody.append("entry.1722455060", this.formData.firstName);
+      formBody.append("entry.83990205", this.formData.lastName);
+      formBody.append("entry.1241286254", this.formData.email);
+      formBody.append("entry.358208186", this.formData.mobile);
+      formBody.append("entry.1175485496", normalizedEmp);
+      formBody.append("entry.1964795572", jobWithProgram);
+      formBody.append("entry.1514514414", "TBD");
+      formBody.append("entry.688307402", txnSummary);
+      formBody.append("entry.220571170", "I Agree");
+
+      await fetch(enrollFormUrl, {
+        method: "POST",
+        mode: "no-cors",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: formBody.toString()
+      });
+    } catch (err) {
+      console.warn("Enrollment Google Form sync notice:", err);
+    }
   }
 
   clearTimers() {
