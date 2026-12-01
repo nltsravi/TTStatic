@@ -6,7 +6,7 @@
  * Features:
  * 1. Generates secure Razorpay Payment Links (/v1/payment_links) prefilled with
  *    customer details (Name, Email, Phone) and fixed backend amount.
- * 2. Hardcoded backend amount (₹500 = 50000 paise) preventing client tampering.
+ * 2. Hardcoded backend amount (₹1 = 100 paise for test verification) preventing client tampering.
  * 3. 20-minute link expiry (minimum >15 mins required by Razorpay Payment Links API).
  * 4. Dual persistence:
  *    - Submits directly to the Enrollment Google Form (1FAIpQLSewPLUL0NJJMrzLmcAVUwzNx7fMfL_7hbfqWI-8jix4Wkjumw)
@@ -34,9 +34,9 @@ const CONFIG = {
   // Name of the sheet tab where user responses and payments are recorded
   SHEET_NAME: "Form Responses 1",
 
-  // Fixed payment amount: ₹500 in paise (1 INR = 100 paise)
-  AMOUNT_PAISE: 50000,
-  AMOUNT_INR: 500,
+  // Fixed payment amount: ₹1 in paise for testing/verification (1 INR = 100 paise)
+  AMOUNT_PAISE: 100,
+  AMOUNT_INR: 1,
   CURRENCY: "INR",
 
   // Product or Service name appearing on Razorpay payment screen
@@ -395,7 +395,7 @@ function doPost(e) {
     // Call Razorpay API to generate a Payment Link with user details & amount
     const rzpUrl = "https://api.razorpay.com/v1/payment_links";
     const rzpPayload = {
-      amount: CONFIG.AMOUNT_PAISE, // ₹500 in paise (50000)
+      amount: CONFIG.AMOUNT_PAISE, // ₹1 in paise (100) for test verification
       currency: CONFIG.CURRENCY,
       accept_partial: false,
       expire_by: expireByEpochSeconds,
@@ -477,6 +477,7 @@ function doPost(e) {
 
     return createJsonResponse({
       success: true,
+      mode: String(keyId).indexOf("rzp_test_") === 0 ? "test" : "live",
       payment_link_id: paymentLinkId,
       payment_url: paymentLinkUrl,
       short_url: paymentLinkUrl,
@@ -678,8 +679,12 @@ function doGet(e) {
       // Payment Link status values: 'created', 'partially_paid', 'paid', 'cancelled', 'expired'
       const plinkStatus = String(rzpData.status || "").toLowerCase();
       amountPaid = Number(rzpData.amount_paid || 0);
+      const hasCompletedPayment = Array.isArray(rzpData.payments) && rzpData.payments.some(function (p) {
+        const ps = String(p && p.status ? p.status : "").toLowerCase();
+        return ps === "captured" || ps === "authorized";
+      });
 
-      if (plinkStatus === "paid" || (rzpData.amount && amountPaid >= rzpData.amount)) {
+      if (plinkStatus === "paid" || hasCompletedPayment || (rzpData.amount && amountPaid >= rzpData.amount)) {
         status = "PAID";
       } else if (plinkStatus === "expired" || plinkStatus === "cancelled") {
         status = "EXPIRED";
@@ -871,6 +876,8 @@ function doGet(e) {
     return createJsonResponse({
       success: true,
       status: status,
+      razorpay_status: rzpData.status || "",
+      mode: String(keyId).indexOf("rzp_test_") === 0 ? "test" : "live",
       reference_id: referenceId,
       payment_link_id: linkId,
       payment_id: paymentId,

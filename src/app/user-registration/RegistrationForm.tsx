@@ -44,6 +44,9 @@ const PROGRAM_DETAILS: Record<string, { title: string; fee?: string }> = {
 // Fallback Google Apps Script URL if environment variable is not defined
 const DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycby6jCb70XkuyzSQ-ZyWREiT35HBt59ROpN6JyuuZbecPPhChxlwZ0h3Vp9tBA6kdM9s/exec";
 
+// Payment amount in INR (₹1 for test payment verification)
+const PAYMENT_AMOUNT_INR = 1;
+
 type UIState = "FORM" | "LOADING" | "PAYMENT_MODAL" | "SUCCESS" | "EXPIRED" | "ERROR";
 
 interface PaymentLinkData {
@@ -114,6 +117,8 @@ export default function RegistrationForm() {
   // Polling & Timer Refs
   const pollIntervalRef = useRef<NodeJS.Timeout | null>(null);
   const timerIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const isPollInFlightRef = useRef<boolean>(false);
+  const activePaymentRef = useRef<{ linkId: string; referenceId: string } | null>(null);
 
   useEffect(() => {
     if (batchParam) {
@@ -138,6 +143,7 @@ export default function RegistrationForm() {
       clearInterval(timerIntervalRef.current);
       timerIntervalRef.current = null;
     }
+    isPollInFlightRef.current = false;
   }, []);
 
   const handleChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
@@ -225,9 +231,13 @@ export default function RegistrationForm() {
    * Status Polling logic (doGet?payment_link_id=...)
    */
   const checkStatus = useCallback(async (linkId: string, isManual = false) => {
+    if (!isManual && isPollInFlightRef.current) return;
+    isPollInFlightRef.current = true;
+
     try {
       const response = await fetch(
-        `${gasUrl}?payment_link_id=${encodeURIComponent(linkId)}&qr_id=${encodeURIComponent(linkId)}`
+        `${gasUrl}?payment_link_id=${encodeURIComponent(linkId)}&qr_id=${encodeURIComponent(linkId)}&_t=${Date.now()}`,
+        { cache: "no-store" }
       );
       const data = await response.json();
 
@@ -240,9 +250,13 @@ export default function RegistrationForm() {
 
       if (data.status === "PAID") {
         clearTimers();
+        const paidAmount = data.amount || PAYMENT_AMOUNT_INR;
+        const verifiedRefId = data.reference_id || activePaymentRef.current?.referenceId || "TT_PAID";
+        activePaymentRef.current = null;
         // Save Razorpay payment_id, method & receipt_sent flag for display on the success screen
         setPaymentData(prev => prev ? {
           ...prev,
+          amount: paidAmount,
           payment_id: data.payment_id || prev.payment_id,
           payment_method: data.payment_method || prev.payment_method,
           receipt_sent: Boolean(data.receipt_sent)
@@ -251,12 +265,13 @@ export default function RegistrationForm() {
         setIsModalOpen(false);
         setUiState("SUCCESS");
         submitEnrollmentToGoogleForm(
-          "PAID (₹500 Verified)",
-          data.reference_id || paymentData?.reference_id || "TT_PAID",
+          `PAID (₹${paidAmount} Verified)`,
+          verifiedRefId,
           data.payment_id ? `${linkId} | PayID: ${data.payment_id}` : linkId
         );
       } else if (data.status === "EXPIRED") {
         clearTimers();
+        activePaymentRef.current = null;
         setIsModalOpen(false);
         setUiState("EXPIRED");
         setError("This Razorpay payment link has expired. Please generate a new payment link.");
@@ -268,8 +283,26 @@ export default function RegistrationForm() {
       if (isManual) {
         alert("Unable to reach verification service right now. Auto-check is running every 4 seconds.");
       }
+    } finally {
+      isPollInFlightRef.current = false;
     }
-  }, [gasUrl, clearTimers, paymentData?.reference_id, submitEnrollmentToGoogleForm]);
+  }, [gasUrl, clearTimers, submitEnrollmentToGoogleForm]);
+
+  // Immediately re-verify status when user returns to this tab after completing payment in UPI app / bank popup
+  useEffect(() => {
+    if (!isModalOpen) return;
+    const handleReturnFocus = () => {
+      if (document.visibilityState === "visible" && activePaymentRef.current?.linkId) {
+        checkStatus(activePaymentRef.current.linkId, false);
+      }
+    };
+    window.addEventListener("focus", handleReturnFocus);
+    document.addEventListener("visibilitychange", handleReturnFocus);
+    return () => {
+      window.removeEventListener("focus", handleReturnFocus);
+      document.removeEventListener("visibilitychange", handleReturnFocus);
+    };
+  }, [isModalOpen, checkStatus]);
 
   /**
    * Start Countdown Timer
@@ -432,7 +465,7 @@ export default function RegistrationForm() {
           email: formData.email.trim(),
           mobile: cleanedMobile,
           phone: cleanedMobile,
-          amount: 500,
+          amount: PAYMENT_AMOUNT_INR,
           employment: formData.employment,
           jobTitle: formData.jobTitle,
           program: programDisplayName,
@@ -457,14 +490,20 @@ export default function RegistrationForm() {
         payment_url: linkUrl,
         reference_id: result.reference_id || "TT_REF",
         expire_by: result.expire_by || result.close_by,
-        amount: result.amount || 500,
+        amount: result.amount || PAYMENT_AMOUNT_INR,
         product_name: result.product_name
       };
+
+      activePaymentRef.current = { linkId, referenceId: normalizedData.reference_id };
 
       // Immediately store the user registration details into the linked Google Sheet via Google Form
       // if the backend script hasn't already written directly to the sheet
       if (!result.sheet_recorded && !result.form_recorded) {
-        submitEnrollmentToGoogleForm("INITIATED (₹500 Link Generated)", normalizedData.reference_id, linkId);
+        submitEnrollmentToGoogleForm(
+          `INITIATED (₹${normalizedData.amount || PAYMENT_AMOUNT_INR} Link Generated)`,
+          normalizedData.reference_id,
+          linkId
+        );
       }
 
       setPaymentData(normalizedData);
@@ -540,7 +579,7 @@ export default function RegistrationForm() {
         <p className="text-gray-600 text-sm max-w-md mb-6 leading-relaxed">
           {isInterestForm 
             ? "Thank you for expressing interest. Our academic counseling team has received your submission and will contact you shortly with cohort schedules."
-            : "Your payment of ₹500 has been verified via Razorpay and your registration form has been recorded. A confirmation receipt with onboarding details has been sent to your email."}
+            : `Your payment of ₹${paymentData?.amount || PAYMENT_AMOUNT_INR} has been verified via Razorpay and your registration form has been recorded. Your official PDF bill receipt has been sent to your email.`}
         </p>
 
         {!isInterestForm && paymentData?.reference_id && (
@@ -559,7 +598,7 @@ export default function RegistrationForm() {
             </div>
             <div className="flex justify-between py-1 border-b border-gray-200">
               <span className="text-gray-500 font-medium">Amount Paid</span>
-              <span className="font-bold text-emerald-700">₹{paymentData.amount || 500}.00</span>
+              <span className="font-bold text-emerald-700">₹{paymentData.amount || PAYMENT_AMOUNT_INR}.00</span>
             </div>
             <div className="flex justify-between py-1 border-b border-gray-200">
               <span className="text-gray-500 font-medium">Reference ID</span>
@@ -657,7 +696,7 @@ export default function RegistrationForm() {
         >
           <span>Enroll & Pay</span>
           <span className="text-[10px] px-1.5 py-0.5 rounded bg-[var(--gold)]/20 text-[var(--navy)] font-bold">
-            ₹500 Pay Now
+            ₹{PAYMENT_AMOUNT_INR} Pay Now
           </span>
         </button>
         <button
@@ -697,7 +736,7 @@ export default function RegistrationForm() {
           <div className="flex-shrink-0 text-right">
             <span className="text-[10px] text-gray-500 uppercase block">Fixed Fee</span>
             <span className="text-base font-extrabold text-[var(--navy)] bg-white px-2.5 py-1 rounded-md border border-gray-200 shadow-sm inline-block">
-              ₹500
+              ₹{PAYMENT_AMOUNT_INR}
             </span>
           </div>
         </div>
@@ -920,7 +959,7 @@ export default function RegistrationForm() {
               <>
                 <CreditCard className="w-4 h-4 text-[var(--gold-light)]" />
                 <span>
-                  {isInterestForm ? "Submit Interest" : "Pay Now (₹500)"}
+                  {isInterestForm ? "Submit Interest" : `Pay Now (₹${PAYMENT_AMOUNT_INR})`}
                 </span>
                 <ArrowRight className="w-4 h-4" />
               </>
@@ -946,7 +985,7 @@ export default function RegistrationForm() {
                 </div>
                 <div>
                   <h3 id="rzp-modal-title" className="text-sm sm:text-base font-bold text-white leading-tight">
-                    Complete Razorpay Payment — ₹{paymentData.amount || 500}
+                    Complete Razorpay Payment — ₹{paymentData.amount || PAYMENT_AMOUNT_INR}
                   </h3>
                   <p className="text-[11px] text-gray-300">
                     {formData.firstName} {formData.lastName} • {formData.email} • +91 {formData.mobile}

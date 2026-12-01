@@ -27,7 +27,7 @@ class TirwinPaymentFlow {
    * @param {Object} options
    * @param {string|HTMLElement} options.container - Container element or selector
    * @param {string} [options.gasUrl] - Custom Google Apps Script Web App URL
-   * @param {number} [options.fixedAmountINR=500] - Fixed amount display
+   * @param {number} [options.fixedAmountINR=1] - Fixed amount display (₹1 for test payment verification)
    * @param {string} [options.productName] - Default product / program title
    * @param {function} [options.onSuccess] - Callback when payment succeeds
    */
@@ -37,7 +37,7 @@ class TirwinPaymentFlow {
       : options.container;
 
     this.gasUrl = options.gasUrl || GAS_WEB_APP_URL;
-    this.fixedAmountINR = options.fixedAmountINR || 500;
+    this.fixedAmountINR = options.fixedAmountINR || 1;
     this.productName = options.productName || "Tirwin Talent Logistics Training";
     this.onSuccess = options.onSuccess || null;
 
@@ -45,6 +45,7 @@ class TirwinPaymentFlow {
     this.state = "FORM"; // 'FORM' | 'LOADING' | 'PAYMENT_MODAL' | 'SUCCESS' | 'EXPIRED' | 'ERROR'
     this.pollInterval = null;
     this.timerInterval = null;
+    this.isPollInFlight = false;
     this.currentPaymentData = null;
     this.remainingSeconds = 20 * 60; // 20 mins
     this.isManualChecking = false;
@@ -319,7 +320,11 @@ class TirwinPaymentFlow {
       // Immediately store user details in the linked Google Sheet via the Enrollment Google Form
       // if the backend script hasn't already recorded it
       if (!result.sheet_recorded && !result.form_recorded) {
-        this.submitEnrollmentToGoogleForm("INITIATED (₹500 Link Generated)", this.currentPaymentData.reference_id, linkId);
+        this.submitEnrollmentToGoogleForm(
+          `INITIATED (₹${this.currentPaymentData.amount || this.fixedAmountINR} Link Generated)`,
+          this.currentPaymentData.reference_id,
+          linkId
+        );
       }
 
       this.remainingSeconds = 20 * 60; // 20 mins
@@ -566,9 +571,11 @@ class TirwinPaymentFlow {
    * Polls doGet?payment_link_id=... on Google Apps Script
    */
   async checkPaymentStatus(linkId, isManual = false) {
+    if (!isManual && this.isPollInFlight) return;
+    this.isPollInFlight = true;
     try {
-      const fetchUrl = `${this.gasUrl}?payment_link_id=${encodeURIComponent(linkId)}&qr_id=${encodeURIComponent(linkId)}`;
-      const response = await fetch(fetchUrl);
+      const fetchUrl = `${this.gasUrl}?payment_link_id=${encodeURIComponent(linkId)}&qr_id=${encodeURIComponent(linkId)}&_t=${Date.now()}`;
+      const response = await fetch(fetchUrl, { cache: "no-store" });
       const result = await response.json();
 
       if (!result.success) {
@@ -580,9 +587,10 @@ class TirwinPaymentFlow {
 
       if (result.status === "PAID") {
         this.clearTimers();
+        const paidAmount = result.amount || this.fixedAmountINR;
         // Record verified PAID status to Google Form / Sheet
         this.submitEnrollmentToGoogleForm(
-          "PAID (₹500 Verified)",
+          `PAID (₹${paidAmount} Verified)`,
           result.reference_id || (this.currentPaymentData ? this.currentPaymentData.reference_id : "TT_PAID"),
           result.payment_id ? `${linkId} | PayID: ${result.payment_id}` : linkId
         );
@@ -606,6 +614,8 @@ class TirwinPaymentFlow {
       if (isManual) {
         alert("Could not reach verification server. We'll continue checking automatically every 4 seconds.");
       }
+    } finally {
+      this.isPollInFlight = false;
     }
   }
 
